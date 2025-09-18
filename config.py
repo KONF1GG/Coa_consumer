@@ -33,7 +33,7 @@ class Config:
     # Prometheus метрики
     PROMETHEUS_ENABLED: bool = os.getenv("PROMETHEUS_ENABLED", "true").lower() == "true"
     PROMETHEUS_HOST: str = os.getenv("PROMETHEUS_HOST", "0.0.0.0")
-    PROMETHEUS_PORT: int = int(os.getenv("PROMETHEUS_PORT", "8000"))
+    PROMETHEUS_PORT: int = int(os.getenv("PROMETHEUS_PORT", "8001"))
     PROMETHEUS_PATH: str = os.getenv("PROMETHEUS_PATH", "/metrics")
 
     @classmethod
