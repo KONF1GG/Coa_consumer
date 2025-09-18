@@ -5,7 +5,7 @@ services:
       context: .
       dockerfile: Dockerfile
     ports:
-      - "9010:9000"
+      - "9010:8001"
     container_name: coa_consumer
     restart: always
     env_file:
