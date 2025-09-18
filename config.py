@@ -30,6 +30,12 @@ class Config:
     MAX_RETRY_ATTEMPTS: int = int(os.getenv("MAX_RETRY_ATTEMPTS", "3"))
     RETRY_DELAY: float = float(os.getenv("RETRY_DELAY", "1.0"))
 
+    # Prometheus метрики
+    PROMETHEUS_ENABLED: bool = os.getenv("PROMETHEUS_ENABLED", "true").lower() == "true"
+    PROMETHEUS_HOST: str = os.getenv("PROMETHEUS_HOST", "0.0.0.0")
+    PROMETHEUS_PORT: int = int(os.getenv("PROMETHEUS_PORT", "8000"))
+    PROMETHEUS_PATH: str = os.getenv("PROMETHEUS_PATH", "/metrics")
+
     @classmethod
     def validate(cls) -> bool:
         """Проверка корректности конфигурации"""
@@ -58,6 +64,16 @@ class Config:
             "dlq_exchange": cls.AMQP_DLQ_EXCHANGE,
             "queue": cls.AMQP_COA_QUEUE,
             "dlq_queue": cls.AMQP_DLQ_QUEUE,
+        }
+
+    @classmethod
+    def get_prometheus_config(cls) -> dict:
+        """Получение конфигурации Prometheus"""
+        return {
+            "enabled": cls.PROMETHEUS_ENABLED,
+            "host": cls.PROMETHEUS_HOST,
+            "port": cls.PROMETHEUS_PORT,
+            "path": cls.PROMETHEUS_PATH,
         }
 
 

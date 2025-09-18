@@ -6,15 +6,18 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from typing import Dict, Any
 
 import aio_pika
+from aiohttp import web
 from dotenv import load_dotenv
 from pyrad.client import Client
 from pyrad import dictionary
 from pyrad import packet
 
 from config import config
+from metrics import metrics, MetricsTimer, RadiusMetricsTimer
 
 # Настройка логирования
 logging.basicConfig(
@@ -55,29 +58,32 @@ class RADIUSClient:
         Returns:
             tuple[bool, str]: (success, reason) - успех операции и причина (при неуспехе)
         """
-        try:
-            # Преобразуем атрибуты в формат pyrad (заменяем дефисы на подчеркивания)
-            pyrad_attributes = {k.replace("-", "_"): v for k, v in attributes.items()}
+        with RadiusMetricsTimer(metrics, "coa_request", self.server):
+            try:
+                # Преобразуем атрибуты в формат pyrad (заменяем дефисы на подчеркивания)
+                pyrad_attributes = {
+                    k.replace("-", "_"): v for k, v in attributes.items()
+                }
 
-            logger.info("Отправка CoA-Request с атрибутами: %s", pyrad_attributes)
+                logger.info("Отправка CoA-Request с атрибутами: %s", pyrad_attributes)
 
-            # Создаем CoA пакет
-            request = self.client.CreateCoAPacket(**pyrad_attributes)
+                # Создаем CoA пакет
+                request = self.client.CreateCoAPacket(**pyrad_attributes)
 
-            # Отправляем пакет
-            result = self.client.SendPacket(request)
+                # Отправляем пакет
+                result = self.client.SendPacket(request)
 
-            logger.info("CoA-Request отправлен, результат: %s", result.code)
+                logger.info("CoA-Request отправлен, результат: %s", result.code)
 
-            # Проверяем код ответа (44 = успех)
-            if result.code == 44 or result.code == 41:
-                return True, "CoA-Request успешно выполнен"
-            else:
-                return False, f"CoA-Request неуспешен, код ответа: {result.code}"
+                # Проверяем код ответа (44 = успех)
+                if result.code == 44 or result.code == 41:
+                    return True, "CoA-Request успешно выполнен"
+                else:
+                    return False, f"CoA-Request неуспешен, код ответа: {result.code}"
 
-        except Exception as e:
-            logger.error("Ошибка отправки CoA-Request: %s", e)
-            return False, f"Исключение при отправке CoA-Request: {str(e)}"
+            except Exception as e:
+                logger.error("Ошибка отправки CoA-Request: %s", e)
+                return False, f"Исключение при отправке CoA-Request: {str(e)}"
 
     def send_disconnect_request(self, attributes: Dict[str, str]) -> tuple[bool, str]:
         """Отправка Disconnect-Request пакета
@@ -85,32 +91,38 @@ class RADIUSClient:
         Returns:
             tuple[bool, str]: (success, reason) - успех операции и причина (при неуспехе)
         """
-        try:
-            # Преобразуем атрибуты в формат pyrad
-            pyrad_attributes = {k.replace("-", "_"): v for k, v in attributes.items()}
+        with RadiusMetricsTimer(metrics, "disconnect_request", self.server):
+            try:
+                # Преобразуем атрибуты в формат pyrad
+                pyrad_attributes = {
+                    k.replace("-", "_"): v for k, v in attributes.items()
+                }
 
-            logger.info(
-                "Отправка Disconnect-Request с атрибутами: %s", pyrad_attributes
-            )
+                logger.info(
+                    "Отправка Disconnect-Request с атрибутами: %s", pyrad_attributes
+                )
 
-            # Создаем Disconnect пакет
-            request = self.client.CreateCoAPacket(
-                code=packet.DisconnectRequest, **pyrad_attributes
-            )
+                # Создаем Disconnect пакет
+                request = self.client.CreateCoAPacket(
+                    code=packet.DisconnectRequest, **pyrad_attributes
+                )
 
-            # Отправляем пакет
-            result = self.client.SendPacket(request)
+                # Отправляем пакет
+                result = self.client.SendPacket(request)
 
-            logger.info("Disconnect-Request отправлен, результат: %s", result.code)
+                logger.info("Disconnect-Request отправлен, результат: %s", result.code)
 
-            if result.code == 44 or result.code == 41:
-                return True, "Disconnect-Request успешно выполнен"
-            else:
-                return False, f"Disconnect-Request неуспешен, код ответа: {result.code}"
+                if result.code == 44 or result.code == 41:
+                    return True, "Disconnect-Request успешно выполнен"
+                else:
+                    return (
+                        False,
+                        f"Disconnect-Request неуспешен, код ответа: {result.code}",
+                    )
 
-        except Exception as e:
-            logger.error("Ошибка отправки Disconnect-Request: %s", e)
-            return False, f"Исключение при отправке Disconnect-Request: {str(e)}"
+            except Exception as e:
+                logger.error("Ошибка отправки Disconnect-Request: %s", e)
+                return False, f"Исключение при отправке Disconnect-Request: {str(e)}"
 
 
 class COAConsumer:
@@ -137,11 +149,31 @@ class COAConsumer:
         self.dlq_queue = None
         # Разрешенные NAS IP адреса для обработки
         self.allowed_nas_ips = {"10.10.1.12", "10.10.15.212"}
+        # Счетчики для расчета скорости обработки
+        self._message_counts = {"kill": 0, "update": 0}
+        self._last_reset_time = time.time()
 
     def is_nas_allowed(self, session_data: Dict[str, Any]) -> bool:
         """Проверяет, разрешен ли NAS IP для обработки"""
         nas_ip = session_data.get("NAS-IP-Address", "")
         return nas_ip in self.allowed_nas_ips
+
+    def _update_processing_rate(self, message_type: str):
+        """Обновляет скорость обработки сообщений"""
+        self._message_counts[message_type] += 1
+
+        current_time = time.time()
+        time_diff = current_time - self._last_reset_time
+
+        # Обновляем скорость каждые 10 секунд
+        if time_diff >= 10:
+            for msg_type, count in self._message_counts.items():
+                rate = count / time_diff if time_diff > 0 else 0
+                metrics.set_messages_per_second(msg_type, rate)
+
+            # Сбрасываем счетчики
+            self._message_counts = {"kill": 0, "update": 0}
+            self._last_reset_time = current_time
 
     async def send_to_dlq(self, original_message: Dict[str, Any], error_reason: str):
         """Отправляет сообщение в мертвую очередь с описанием ошибки"""
@@ -218,6 +250,9 @@ class COAConsumer:
                 self.dlq_name,
             )
 
+            # Обновляем метрики соединений
+            metrics.set_active_connections(1)
+
         except Exception as e:
             logger.error("Ошибка подключения к RabbitMQ: %s", e)
             raise
@@ -235,11 +270,16 @@ class COAConsumer:
         """Отключение от RabbitMQ"""
         if self.connection:
             await self.connection.close()
+            # Обновляем метрики соединений
+            metrics.set_active_connections(0)
             logger.info("Отключен от RabbitMQ")
 
     async def process_message(self, message: aio_pika.IncomingMessage):
         """Обработка входящего сообщения"""
         async with message.process():
+            request_type = "unknown"
+            nas_ip = "unknown"
+
             try:
                 # Декодируем сообщение
                 body = message.body.decode("utf-8")
@@ -251,29 +291,42 @@ class COAConsumer:
                 )
 
                 # Обрабатываем сообщение в зависимости от типа
-                request_type = data.get("type")
+                request_type = data.get("type", "unknown")
                 session_data = data.get("session_data", {})
                 attributes = data.get("attributes", {})
+                nas_ip = session_data.get("NAS-IP-Address", "unknown")
+
+                # Записываем получение сообщения
+                metrics.record_message_received(request_type, nas_ip)
 
                 # Проверяем, разрешен ли NAS IP для обработки
                 if not self.is_nas_allowed(session_data):
-                    nas_ip = session_data.get("NAS-IP-Address", "unknown")
                     error_reason = f"NAS IP '{nas_ip}' не разрешен для обработки"
                     logger.info(
                         "Сообщение для NAS %s отправлено в мертвую очередь", nas_ip
                     )
+                    metrics.record_message_dlq("nas_not_allowed", nas_ip)
                     await self.send_to_dlq(data, error_reason)
                     return
 
-                if request_type == "kill":
-                    await self.handle_kill_request(session_data, data)
-                elif request_type == "update":
-                    await self.handle_update_request(session_data, attributes, data)
-                else:
-                    error_reason = f"Неизвестный тип COA запроса: {request_type}"
-                    logger.warning(error_reason)
-                    await self.send_to_dlq(data, error_reason)
-                    return
+                # Обрабатываем с измерением времени
+                with MetricsTimer(metrics, request_type, nas_ip):
+                    if request_type == "kill":
+                        await self.handle_kill_request(session_data, data)
+                    elif request_type == "update":
+                        await self.handle_update_request(session_data, attributes, data)
+                    else:
+                        error_reason = f"Неизвестный тип COA запроса: {request_type}"
+                        logger.warning(error_reason)
+                        metrics.record_message_dlq("unknown_request_type", nas_ip)
+                        await self.send_to_dlq(data, error_reason)
+                        return
+
+                # Обновляем скорость обработки
+                self._update_processing_rate(request_type)
+
+                # Записываем успешную обработку
+                metrics.record_message_processed(request_type, nas_ip, "success")
 
                 logger.info(
                     "COA сообщение %s обработано успешно", data.get("request_id")
@@ -282,6 +335,8 @@ class COAConsumer:
             except json.JSONDecodeError as e:
                 error_reason = f"Ошибка декодирования JSON: {str(e)}"
                 logger.error(error_reason)
+                metrics.record_error("json_decode_error", nas_ip)
+                metrics.record_message_dlq("json_decode_error", nas_ip)
                 # Для JSON ошибок пытаемся отправить в DLQ оригинальное сообщение
                 try:
                     raw_body = message.body.decode("utf-8")
@@ -294,6 +349,8 @@ class COAConsumer:
             except Exception as e:
                 error_reason = f"Ошибка обработки сообщения: {str(e)}"
                 logger.error(error_reason, exc_info=True)
+                metrics.record_error("processing_error", nas_ip)
+                metrics.record_message_dlq("processing_error", nas_ip)
                 # Для других ошибок пытаемся отправить в DLQ
                 try:
                     raw_body = message.body.decode("utf-8")
@@ -341,10 +398,14 @@ class COAConsumer:
                     f"Disconnect-Request неуспешен для сессии {session_id}: {reason}"
                 )
                 logger.error(error_reason)
+                metrics.record_error("radius_disconnect_failed", nas_ip)
+                metrics.record_message_dlq("radius_disconnect_failed", nas_ip)
                 await self.send_to_dlq(original_message, error_reason)
         except Exception as e:
             error_reason = f"Ошибка при отправке Disconnect-Request для сессии {session_id}: {str(e)}"
             logger.error(error_reason)
+            metrics.record_error("radius_disconnect_exception", nas_ip)
+            metrics.record_message_dlq("radius_disconnect_exception", nas_ip)
             await self.send_to_dlq(original_message, error_reason)
 
     def _build_kill_attributes(self, session_data: Dict[str, Any]) -> Dict[str, str]:
@@ -397,12 +458,16 @@ class COAConsumer:
                     f"CoA-Request неуспешен для сессии {session_id}: {reason}"
                 )
                 logger.error(error_reason)
+                metrics.record_error("radius_coa_failed", nas_ip)
+                metrics.record_message_dlq("radius_coa_failed", nas_ip)
                 await self.send_to_dlq(original_message, error_reason)
         except Exception as e:
             error_reason = (
                 f"Ошибка при отправке CoA-Request для сессии {session_id}: {str(e)}"
             )
             logger.error(error_reason)
+            metrics.record_error("radius_coa_exception", nas_ip)
+            metrics.record_message_dlq("radius_coa_exception", nas_ip)
             await self.send_to_dlq(original_message, error_reason)
 
     async def start_consuming(self):
@@ -418,6 +483,57 @@ class COAConsumer:
         except Exception as e:
             logger.error("Ошибка при потреблении сообщений: %s", e)
             raise
+
+
+async def create_metrics_app():
+    """Создает HTTP приложение для Prometheus метрик"""
+    app = web.Application()
+
+    async def metrics_handler(_request):
+        """Обработчик для /metrics endpoint"""
+        return web.Response(
+            text=metrics.get_metrics(),
+            content_type="text/plain; version=0.0.4",
+            charset="utf-8",
+        )
+
+    async def health_handler(_request):
+        """Обработчик для health check"""
+        return web.json_response(
+            {"status": "healthy", "service": "coa-consumer", "version": "0.1.0"}
+        )
+
+    # Добавляем маршруты
+    app.router.add_get("/metrics", metrics_handler)
+    app.router.add_get("/health", health_handler)
+    app.router.add_get("/", health_handler)  # Корневой путь тоже health check
+
+    return app
+
+
+async def start_metrics_server():
+    """Запускает HTTP сервер для метрик"""
+    if not config.PROMETHEUS_ENABLED:
+        logger.info("Prometheus метрики отключены")
+        return None
+
+    app = await create_metrics_app()
+
+    # Запускаем сервер
+    runner = web.AppRunner(app)
+    await runner.setup()
+
+    site = web.TCPSite(runner, host=config.PROMETHEUS_HOST, port=config.PROMETHEUS_PORT)
+
+    await site.start()
+    logger.info(
+        "HTTP сервер для метрик запущен на %s:%s%s",
+        config.PROMETHEUS_HOST,
+        config.PROMETHEUS_PORT,
+        config.PROMETHEUS_PATH,
+    )
+
+    return runner
 
 
 async def main():
@@ -445,6 +561,9 @@ async def main():
         amqp_url, exchange_name, dlq_exchange_name, queue_name, dlq_name
     )
 
+    # Запускаем HTTP сервер для метрик
+    metrics_runner = await start_metrics_server()
+
     try:
         # Подключаемся к RabbitMQ
         await consumer.connect()
@@ -457,8 +576,13 @@ async def main():
     except Exception as e:
         logger.error("Критическая ошибка: %s", e, exc_info=True)
     finally:
-        # Отключаемся
+        # Отключаемся от RabbitMQ
         await consumer.disconnect()
+
+        # Останавливаем HTTP сервер
+        if metrics_runner:
+            await metrics_runner.cleanup()
+            logger.info("HTTP сервер для метрик остановлен")
 
 
 if __name__ == "__main__":

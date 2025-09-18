@@ -8,4 +8,6 @@ dependencies = [
     "aio-pika>=9.5.7",
     "python-dotenv>=1.1.1",
     "pyrad>=2.4",
+    "prometheus-client>=0.20.0",
+    "aiohttp>=3.9.0",
 ]
